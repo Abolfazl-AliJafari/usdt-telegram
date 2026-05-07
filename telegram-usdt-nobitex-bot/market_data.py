@@ -212,11 +212,10 @@ def _iter_wallex_markets(payload: Any) -> list[dict[str, Any]]:
 def getWallexMarketPrice(markets_payload: Any, symbols: Sequence[str]) -> float:
     markets = _iter_wallex_markets(markets_payload)
     wanted = {s.upper(): s for s in symbols}
-    for m in markets:
-        sym = str(m.get("symbol") or m.get("key") or m.get("name") or "").upper()
-        if sym not in wanted:
-            continue
-        stats = m.get("stats") if isinstance(m.get("stats"), dict) else {}
+    candidates: list[tuple[int, dict[str, Any]]] = []
+
+    def _extract_price(market: dict[str, Any]) -> float | None:
+        stats = market.get("stats") if isinstance(market.get("stats"), dict) else {}
         for field in ("lastPrice", "askPrice", "bidPrice"):
             val = stats.get(field)
             if val is None:
@@ -225,6 +224,31 @@ def getWallexMarketPrice(markets_payload: Any, symbols: Sequence[str]) -> float:
                 return float(val)
             except Exception:
                 continue
+        return None
+
+    for m in markets:
+        sym = str(m.get("symbol") or m.get("key") or m.get("name") or "").upper()
+        if sym in wanted:
+            candidates.append((0, m))
+
+    # Fuzzy fallback: Wallex sometimes changes symbol naming; try substring matches.
+    if not candidates:
+        needles = {s.upper() for s in symbols}
+        for m in markets:
+            sym = str(m.get("symbol") or m.get("key") or m.get("name") or "").upper()
+            if not sym:
+                continue
+            for needle in needles:
+                if needle in sym:
+                    candidates.append((1, m))
+                    break
+
+    # Try candidates in priority order: exact match then fuzzy match.
+    for _, m in sorted(candidates, key=lambda x: x[0]):
+        price = _extract_price(m)
+        if price is not None:
+            return price
+
     raise MarketDataError(f"Wallex symbols not found or no price: {list(symbols)}")
 
 
@@ -246,11 +270,6 @@ async def build_current_prices(session: aiohttp.ClientSession) -> CurrentPrices:
 
     gold_ounce_usd: float | None = None
     gold_gram_18k_toman: int | None = None
-
-    silver_ounce_usd: float | None = None
-    silver_ounce_toman: int | None = None
-
-    oil_usd: float | None = None
     btc_usd: float | None = None
     eth_usd: float | None = None
 
@@ -305,40 +324,6 @@ async def build_current_prices(session: aiohttp.ClientSession) -> CurrentPrices:
     except Exception as exc:
         logger.warning("Failed to compute gold gram 18k: %s", exc)
 
-    # Silver ounce USD and Toman: Wallex only
-    try:
-        if wallex_payload is not None:
-            silver_ounce_usd = getWallexMarketPrice(
-                wallex_payload, ["SLVONUSDT", "SLVON", "XAGUSDT", "SILVERUSDT", "KAGUSDT"]
-            )
-    except Exception as exc:
-        logger.warning("Failed to fetch silver USD from Wallex: %s", exc)
-
-    try:
-        if wallex_payload is not None:
-            silver_ounce_toman = int(
-                round(
-                    getWallexMarketPrice(
-                        wallex_payload, ["SLVONTMN", "XAGTMN", "SILVERTMN", "KAGTMN"]
-                    )
-                )
-            )
-    except Exception:
-        silver_ounce_toman = None
-        # If only USD is available, optionally convert using USDT/RLS
-        try:
-            if silver_ounce_usd is not None and usdt_rls is not None:
-                silver_ounce_toman = _rls_to_toman(float(silver_ounce_usd) * float(usdt_rls))
-        except Exception:
-            silver_ounce_toman = None
-
-    # Digital oil certificate from Wallex (USD)
-    try:
-        if wallex_payload is not None:
-            oil_usd = getWallexMarketPrice(wallex_payload, ["USOONUSDT", "USOON"])
-    except Exception as exc:
-        logger.warning("Failed to fetch digital oil certificate from Wallex: %s", exc)
-
     # CoinGecko crypto (USD only)
     try:
         cg = await fetchCoinGeckoPrices(session, ["bitcoin", "ethereum"])
@@ -353,9 +338,6 @@ async def build_current_prices(session: aiohttp.ClientSession) -> CurrentPrices:
         gbp_toman=gbp_toman,
         gold_ounce_usd=gold_ounce_usd,
         gold_gram_18k_toman=gold_gram_18k_toman,
-        silver_ounce_usd=silver_ounce_usd,
-        silver_ounce_toman=silver_ounce_toman,
-        oil_usd=oil_usd,
         btc_usd=btc_usd,
         eth_usd=eth_usd,
     )

@@ -47,9 +47,6 @@ class CurrentPrices:
     gbp_toman: int | None
     gold_ounce_usd: float | None
     gold_gram_18k_toman: int | None
-    silver_ounce_usd: float | None
-    silver_ounce_toman: int | None
-    oil_usd: float | None
     btc_usd: float | None
     eth_usd: float | None
 
@@ -174,7 +171,7 @@ def formatTelegramMarketReport(
     previous_prices: dict[str, float | int],
     timezone_name: str,
 ) -> str:
-    header = "نرخ فروش #دلار، #ارز، #نفت، #نقره و #طلا در بازار -- تغییر نسبت به قیمت قبلی - درصد"
+    header = "نرخ فروش #دلار، #ارز و #طلا در بازار -- تغییر نسبت به قیمت قبلی - درصد"
     lines: list[str] = [header, ""]
 
     # Order must match the spec.
@@ -191,17 +188,6 @@ def formatTelegramMarketReport(
             "toman",
             previous_prices.get("gold_gram_18k_toman"),
         )
-    )
-    lines.append("")
-
-    lines.append(formatPriceLine("اونس نقره", prices.silver_ounce_usd, "usd", previous_prices.get("silver_ounce_usd")))
-    lines.append(
-        formatPriceLine("اونس نقره", prices.silver_ounce_toman, "toman", previous_prices.get("silver_ounce_toman"))
-    )
-    lines.append("")
-
-    lines.append(
-        formatPriceLine("گواهی نفت دیجیتال", prices.oil_usd, "usd", previous_prices.get("oil_usd"))
     )
     lines.append("")
 
