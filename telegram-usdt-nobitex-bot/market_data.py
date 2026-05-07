@@ -1,4 +1,4 @@
-"""Market data fetchers for Telegram price message.
+"""Market data fetchers for Telegram market report.
 
 Design goals:
 - One shared aiohttp session
@@ -12,12 +12,11 @@ import asyncio
 import logging
 import os
 import time
-from dataclasses import dataclass
-from typing import Any, Callable, Coroutine, Mapping
+from typing import Any, Callable, Coroutine, Mapping, Sequence
 
 import aiohttp
 
-from formatter import MultiPrices
+from formatter import CurrentPrices
 
 logger = logging.getLogger(__name__)
 
@@ -172,90 +171,64 @@ async def fetchFiatUsdRates(session: aiohttp.ClientSession) -> tuple[float, floa
 
     return await _cached("frankfurter_usd_eur_gbp", 300, _do)
 
+async def fetchWallexMarkets(session: aiohttp.ClientSession) -> Any:
+    url = "https://api.wallex.ir/v1/markets"
 
-async def fetchGoldPrice(session: aiohttp.ClientSession) -> float:
-    prices = await fetchCoinGeckoPrices(session, ["tether-gold"])
-    if "tether-gold" not in prices:
-        raise MarketDataError("CoinGecko missing tether-gold usd")
-    return float(prices["tether-gold"])
-
-
-async def fetchSilverPrice(session: aiohttp.ClientSession) -> float | None:
-    """Return silver (XAG) troy ounce price in USD if a configured provider exists."""
-    api_key = (
-        os.getenv("METALS_API_KEY", "").strip()
-        or os.getenv("SILVER_API_KEY", "").strip()
-        or os.getenv("GOLD_API_KEY", "").strip()
-        or ""
-    ).strip()
-    if not api_key:
-        return None
-
-    # metals-api.com provides XAG/USD in quotes via base=USD&symbols=XAG
-    # (We keep it minimal and optional; if this fails we show ناموجود.)
-    url = f"https://metals-api.com/api/latest?access_key={api_key}&base=USD&symbols=XAG"
-
-    async def _do() -> float | None:
+    async def _do() -> Any:
         async with session.get(url, headers={"Accept": "application/json"}) as resp:
             if resp.status != 200:
-                raise MarketDataError(f"Metals API HTTP {resp.status}")
-            data: Any = await resp.json(content_type=None)
-            if not isinstance(data, dict):
-                raise MarketDataError("Metals API JSON is not an object")
-            rates = data.get("rates")
-            if not isinstance(rates, dict) or "XAG" not in rates:
-                raise MarketDataError("Metals API missing rates.XAG")
-            # With base=USD, XAG is USD->XAG, so USD per XAG = 1 / rate.
-            xag = float(rates["XAG"])
-            if xag == 0:
-                raise MarketDataError("Metals API invalid XAG rate")
-            return 1.0 / xag
+                raise MarketDataError(f"Wallex markets HTTP {resp.status}")
+            return await resp.json(content_type=None)
 
-    return await _cached("metals_xag_usd_per_oz", 300, _do)
+    return await _cached("wallex_markets", 30, _do)
 
 
-@dataclass(frozen=True)
-class OilPrice:
-    brent_usd: float
+def _iter_wallex_markets(payload: Any) -> list[dict[str, Any]]:
+    # Wallex shapes can vary. Handle common cases:
+    # - {"result": {"SYMBOL": {...}, ...}}
+    # - {"result": [{...}, {...}]}
+    # - {"markets": [...]}
+    if isinstance(payload, dict):
+        if "result" in payload:
+            result = payload["result"]
+            if isinstance(result, dict):
+                markets: list[dict[str, Any]] = []
+                for sym, obj in result.items():
+                    if isinstance(obj, dict):
+                        o = dict(obj)
+                        o.setdefault("symbol", sym)
+                        markets.append(o)
+                return markets
+            if isinstance(result, list):
+                return [m for m in result if isinstance(m, dict)]
+        for key in ("markets", "data"):
+            if key in payload and isinstance(payload[key], list):
+                return [m for m in payload[key] if isinstance(m, dict)]
+    if isinstance(payload, list):
+        return [m for m in payload if isinstance(m, dict)]
+    return []
 
 
-async def _fetch_oilpriceapi_brent(session: aiohttp.ClientSession, api_key: str) -> OilPrice:
-    # Provider: OilPriceAPI (token-based). Exact response shapes vary by plan.
-    url = "https://api.oilpriceapi.com/v1/prices/latest"
-    headers = {"Authorization": f"Token {api_key}", "Accept": "application/json"}
-    async with session.get(url, headers=headers) as resp:
-        if resp.status != 200:
-            raise MarketDataError(f"OilPriceAPI HTTP {resp.status}")
-        data: Any = await resp.json(content_type=None)
-        if not isinstance(data, dict):
-            raise MarketDataError("OilPriceAPI JSON is not an object")
-        # Try a few common shapes.
-        price = None
-        if isinstance(data.get("data"), dict):
-            price = data["data"].get("price")
-        if price is None:
-            price = data.get("price")
-        if price is None:
-            raise MarketDataError("OilPriceAPI missing price field")
-        return OilPrice(brent_usd=float(price))
+def getWallexMarketPrice(markets_payload: Any, symbols: Sequence[str]) -> float:
+    markets = _iter_wallex_markets(markets_payload)
+    wanted = {s.upper(): s for s in symbols}
+    for m in markets:
+        sym = str(m.get("symbol") or m.get("key") or m.get("name") or "").upper()
+        if sym not in wanted:
+            continue
+        stats = m.get("stats") if isinstance(m.get("stats"), dict) else {}
+        for field in ("lastPrice", "askPrice", "bidPrice"):
+            val = stats.get(field)
+            if val is None:
+                continue
+            try:
+                return float(val)
+            except Exception:
+                continue
+    raise MarketDataError(f"Wallex symbols not found or no price: {list(symbols)}")
 
 
-async def _fetch_apininjas_brent(session: aiohttp.ClientSession, api_key: str) -> OilPrice:
-    raise NotImplementedError("API Ninjas oil provider is disabled by project requirements.")
-
-
-async def fetchOilPrice(session: aiohttp.ClientSession) -> OilPrice | None:
-    api_key = (os.getenv("OIL_PRICE_API_KEY", "").strip() or None)
-    if not api_key:
-        return None
-
-    async def _do() -> OilPrice | None:
-        return await _fetch_oilpriceapi_brent(session, api_key)
-
-    return await _cached("oil_brent_usd", 300, _do)
-
-
-async def build_multi_prices(session: aiohttp.ClientSession) -> MultiPrices:
+async def build_current_prices(session: aiohttp.ClientSession) -> CurrentPrices:
     # USDT/RLS (Rial) is the base conversion proxy for USD->Rial.
     usdt_rls: int | None = None
     try:
@@ -264,21 +237,20 @@ async def build_multi_prices(session: aiohttp.ClientSession) -> MultiPrices:
     except Exception as exc:
         logger.error("Failed to fetch USDT/RLS from Nobitex stats: %s", exc)
 
-    def _rls_to_toman(rls: int) -> int:
-        return int(round(rls / 10))
+    def _rls_to_toman(rls: float) -> int:
+        return int(round(float(rls) / 10.0))
 
     usdt_toman: int | None = _rls_to_toman(usdt_rls) if usdt_rls is not None else None
     eur_toman: int | None = None
     gbp_toman: int | None = None
 
     gold_ounce_usd: float | None = None
-    gold_toman: int | None = None
+    gold_gram_18k_toman: int | None = None
 
     silver_ounce_usd: float | None = None
-    silver_gram_toman: int | None = None
+    silver_ounce_toman: int | None = None
 
-    brent_usd: float | None = None
-    brent_toman: int | None = None
+    oil_usd: float | None = None
     btc_usd: float | None = None
     eth_usd: float | None = None
 
@@ -291,22 +263,81 @@ async def build_multi_prices(session: aiohttp.ClientSession) -> MultiPrices:
     except Exception as exc:
         logger.warning("Failed to fetch/compute EUR/GBP in Toman: %s", exc)
 
-    # Gold (USD per ounce via XAUT)
+    # Wallex markets (gold/silver/oil preferred)
+    wallex_payload: Any | None = None
     try:
-        gold_ounce_usd = await fetchGoldPrice(session)
-        if usdt_rls is not None and gold_ounce_usd is not None:
-            gold_toman = _rls_to_toman(int(round(gold_ounce_usd * usdt_rls)))
+        wallex_payload = await fetchWallexMarkets(session)
     except Exception as exc:
-        logger.warning("Failed to fetch/compute gold: %s", exc)
+        logger.warning("Failed to fetch Wallex markets: %s", exc)
 
-    # Silver (optional, only if a metals API key exists)
+    # Gold ounce USD: Wallex XAUTUSDT/PAXGUSDT -> Nobitex xaut-usdt/paxg-usdt -> CoinGecko
+    if wallex_payload is not None:
+        try:
+            gold_ounce_usd = getWallexMarketPrice(wallex_payload, ["XAUTUSDT", "PAXGUSDT"])
+        except Exception:
+            gold_ounce_usd = None
+    if gold_ounce_usd is None:
+        try:
+            if usdt_rls is not None:
+                # These pairs are priced in USDT (≈ USD). Try XAUT first, then PAXG.
+                try:
+                    gold_ounce_usd = float(getNobitexPairPrice(stats, "xaut-usdt"))
+                except Exception:
+                    gold_ounce_usd = float(getNobitexPairPrice(stats, "paxg-usdt"))
+        except Exception:
+            gold_ounce_usd = None
+    if gold_ounce_usd is None:
+        try:
+            cg_gold = await fetchCoinGeckoPrices(session, ["tether-gold", "pax-gold"])
+            if "tether-gold" in cg_gold:
+                gold_ounce_usd = cg_gold["tether-gold"]
+            elif "pax-gold" in cg_gold:
+                gold_ounce_usd = cg_gold["pax-gold"]
+        except Exception:
+            gold_ounce_usd = None
+
+    # Gold gram 18k in Toman (derived)
     try:
-        silver_ounce_usd = await fetchSilverPrice(session)
-        if silver_ounce_usd is not None and usdt_rls is not None:
-            silver_gram_usd = silver_ounce_usd / TROY_OUNCE_GRAMS
-            silver_gram_toman = _rls_to_toman(int(round(silver_gram_usd * usdt_rls)))
+        if gold_ounce_usd is not None and usdt_rls is not None:
+            gram_24k_usd = float(gold_ounce_usd) / TROY_OUNCE_GRAMS
+            gram_18k_usd = gram_24k_usd * 0.75
+            gold_gram_18k_toman = _rls_to_toman(gram_18k_usd * float(usdt_rls))
     except Exception as exc:
-        logger.warning("Failed to fetch/compute silver: %s", exc)
+        logger.warning("Failed to compute gold gram 18k: %s", exc)
+
+    # Silver ounce USD and Toman: Wallex only
+    try:
+        if wallex_payload is not None:
+            silver_ounce_usd = getWallexMarketPrice(
+                wallex_payload, ["SLVONUSDT", "SLVON", "XAGUSDT", "SILVERUSDT", "KAGUSDT"]
+            )
+    except Exception as exc:
+        logger.warning("Failed to fetch silver USD from Wallex: %s", exc)
+
+    try:
+        if wallex_payload is not None:
+            silver_ounce_toman = int(
+                round(
+                    getWallexMarketPrice(
+                        wallex_payload, ["SLVONTMN", "XAGTMN", "SILVERTMN", "KAGTMN"]
+                    )
+                )
+            )
+    except Exception:
+        silver_ounce_toman = None
+        # If only USD is available, optionally convert using USDT/RLS
+        try:
+            if silver_ounce_usd is not None and usdt_rls is not None:
+                silver_ounce_toman = _rls_to_toman(float(silver_ounce_usd) * float(usdt_rls))
+        except Exception:
+            silver_ounce_toman = None
+
+    # Digital oil certificate from Wallex (USD)
+    try:
+        if wallex_payload is not None:
+            oil_usd = getWallexMarketPrice(wallex_payload, ["USOONUSDT", "USOON"])
+    except Exception as exc:
+        logger.warning("Failed to fetch digital oil certificate from Wallex: %s", exc)
 
     # CoinGecko crypto (USD only)
     try:
@@ -316,26 +347,15 @@ async def build_multi_prices(session: aiohttp.ClientSession) -> MultiPrices:
     except Exception as exc:
         logger.warning("Failed to fetch CoinGecko crypto: %s", exc)
 
-    # Oil (optional)
-    try:
-        oil = await fetchOilPrice(session)
-        if oil is not None:
-            brent_usd = oil.brent_usd
-            if usdt_rls is not None and brent_usd is not None:
-                brent_toman = _rls_to_toman(int(round(brent_usd * usdt_rls)))
-    except Exception as exc:
-        logger.warning("Failed to fetch oil price: %s", exc)
-
-    return MultiPrices(
+    return CurrentPrices(
         usdt_toman=usdt_toman,
         eur_toman=eur_toman,
         gbp_toman=gbp_toman,
         gold_ounce_usd=gold_ounce_usd,
-        gold_toman=gold_toman,
+        gold_gram_18k_toman=gold_gram_18k_toman,
         silver_ounce_usd=silver_ounce_usd,
-        silver_gram_toman=silver_gram_toman,
-        brent_usd=brent_usd,
-        brent_toman=brent_toman,
+        silver_ounce_toman=silver_ounce_toman,
+        oil_usd=oil_usd,
         btc_usd=btc_usd,
         eth_usd=eth_usd,
     )

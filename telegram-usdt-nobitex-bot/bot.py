@@ -13,9 +13,10 @@ from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, T
 from telegram.ext import Application, ChatMemberHandler, CommandHandler, ContextTypes, Defaults
 
 from config import Config, ConfigurationError
-from formatter import format_prices_message
-from market_data import build_multi_prices
+from formatter import formatTelegramMarketReport
+from market_data import build_current_prices
 from nobitex_client import DEFAULT_HEADERS
+from previous_prices import loadPreviousPrices, savePreviousPrices
 from storage import ChatStorage
 
 logging.basicConfig(
@@ -79,8 +80,11 @@ async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.application.bot_data["config"]
     try:
         session: aiohttp.ClientSession = context.application.bot_data["http_session"]
-        prices = await build_multi_prices(session)
-        text = format_prices_message(prices, config.timezone)
+        prices = await build_current_prices(session)
+        previous_path: str = context.application.bot_data["previous_prices_path"]
+        previous = loadPreviousPrices(previous_path)
+        text = formatTelegramMarketReport(prices, previous, config.timezone)
+        savePreviousPrices(previous_path, {**previous, **prices.as_json_dict()})
     except Exception as exc:
         logger.error("Error on /price: %s", exc)
         text = "دریافت قیمت‌ها ناموفق بود. لحظاتی بعد دوباره تلاش کنید."
@@ -128,8 +132,11 @@ async def scheduled_broadcast(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         session: aiohttp.ClientSession = application.bot_data["http_session"]
-        prices = await build_multi_prices(session)
-        text = format_prices_message(prices, config.timezone)
+        prices = await build_current_prices(session)
+        previous_path: str = application.bot_data["previous_prices_path"]
+        previous = loadPreviousPrices(previous_path)
+        text = formatTelegramMarketReport(prices, previous, config.timezone)
+        savePreviousPrices(previous_path, {**previous, **prices.as_json_dict()})
     except Exception as exc:
         logger.error("Scheduled fetch failed: %s", exc)
         return
@@ -191,6 +198,7 @@ def build_application(config: Config, storage: ChatStorage) -> Application:
     )
     application.bot_data["config"] = config
     application.bot_data["storage"] = storage
+    application.bot_data["previous_prices_path"] = "previous-prices.json"
 
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("status", cmd_status))
