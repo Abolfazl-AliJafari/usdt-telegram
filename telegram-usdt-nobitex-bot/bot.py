@@ -1,11 +1,10 @@
-"""Telegram bot entrypoint: Nobitex USDT/IRT price broadcasts to stored groups."""
+"""Telegram bot entrypoint: multi-price broadcasts to stored groups."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import sys
-from typing import TYPE_CHECKING
 
 import aiohttp
 from telegram import Chat, Update
@@ -14,12 +13,10 @@ from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, T
 from telegram.ext import Application, ChatMemberHandler, CommandHandler, ContextTypes, Defaults
 
 from config import Config, ConfigurationError
-from formatter import format_price_message
-from nobitex_client import DEFAULT_HEADERS, NobitexAPIError, NobitexClient
+from formatter import format_prices_message
+from market_data import build_multi_prices
+from nobitex_client import DEFAULT_HEADERS
 from storage import ChatStorage
-
-if TYPE_CHECKING:
-    pass
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
@@ -45,7 +42,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "سلام! این ربات برای گروه‌هاست.\n\n"
             "ربات را به گروه یا سوپرگروه خود اضافه کنید تا هر "
             f"{context.application.bot_data['config'].send_interval_seconds} "
-            "ثانیه قیمت لحظه‌ای تتر (USDT/IRT) از نوبیتکس ارسال شود.\n\n"
+            "ثانیه یک پیام قیمت‌های لحظه‌ای ارسال شود.\n\n"
             "پس از اضافه کردن، می‌توانید در همان گروه دستور /start را بزنید تا "
             "گروه در لیست ارسال ثبت شود."
         )
@@ -80,16 +77,13 @@ async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat is None or update.message is None:
         return
     config: Config = context.application.bot_data["config"]
-    client: NobitexClient = context.application.bot_data["nobitex"]
     try:
-        ticker = await client.fetch_ticker(config.nobitex_symbol)
-        text = format_price_message(ticker, config.timezone)
-    except NobitexAPIError as exc:
-        logger.error("Nobitex error on /price: %s", exc)
-        await update.message.reply_text(
-            "دریافت قیمت از نوبیتکس ناموفق بود. لحظاتی بعد دوباره تلاش کنید."
-        )
-        return
+        session: aiohttp.ClientSession = context.application.bot_data["http_session"]
+        prices = await build_multi_prices(session)
+        text = format_prices_message(prices, config.timezone)
+    except Exception as exc:
+        logger.error("Error on /price: %s", exc)
+        text = "دریافت قیمت‌ها ناموفق بود. لحظاتی بعد دوباره تلاش کنید."
     await update.message.reply_text(text)
 
 
@@ -110,7 +104,6 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if new in (
         ChatMemberStatus.MEMBER.value,
         ChatMemberStatus.ADMINISTRATOR.value,
-        ChatMemberStatus.RESTRICTED.value,
     ):
         _persist_group(storage, chat)
         logger.info("Bot added or present in chat_id=%s status=%s", chat.id, new)
@@ -128,19 +121,18 @@ async def scheduled_broadcast(context: ContextTypes.DEFAULT_TYPE) -> None:
     application = context.application
     config: Config = application.bot_data["config"]
     storage: ChatStorage = application.bot_data["storage"]
-    client: NobitexClient = application.bot_data["nobitex"]
 
     chat_ids = storage.list_chats()
     if not chat_ids:
         return
 
     try:
-        ticker = await client.fetch_ticker(config.nobitex_symbol)
-    except NobitexAPIError as exc:
-        logger.error("Scheduled Nobitex fetch failed: %s", exc)
+        session: aiohttp.ClientSession = application.bot_data["http_session"]
+        prices = await build_multi_prices(session)
+        text = format_prices_message(prices, config.timezone)
+    except Exception as exc:
+        logger.error("Scheduled fetch failed: %s", exc)
         return
-
-    text = format_price_message(ticker, config.timezone)
     bot = application.bot
 
     for chat_id in chat_ids:
@@ -167,7 +159,6 @@ async def post_init(application: Application) -> None:
     timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=20)
     session = aiohttp.ClientSession(timeout=timeout, headers=dict(DEFAULT_HEADERS))
     application.bot_data["http_session"] = session
-    application.bot_data["nobitex"] = NobitexClient(session, config.nobitex_orderbook_url_template)
 
     jq = application.job_queue
     if jq is None:
