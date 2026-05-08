@@ -43,19 +43,44 @@ def format_usd(value: float | int) -> str:
 @dataclass(frozen=True)
 class CurrentPrices:
     usdt_toman: int | None
+    usdt_toman_low24: int | None
+    usdt_toman_high24: int | None
     eur_toman: int | None
+    eur_toman_low24: int | None
+    eur_toman_high24: int | None
     gbp_toman: int | None
+    gbp_toman_low24: int | None
+    gbp_toman_high24: int | None
     gold_ounce_usd: float | None
+    gold_ounce_usd_low24: float | None
+    gold_ounce_usd_high24: float | None
     gold_gram_18k_toman: int | None
+    gold_gram_18k_toman_low24: int | None
+    gold_gram_18k_toman_high24: int | None
     btc_usd: float | None
+    btc_usd_low24: float | None
+    btc_usd_high24: float | None
     eth_usd: float | None
+    eth_usd_low24: float | None
+    eth_usd_high24: float | None
 
     def as_json_dict(self) -> dict[str, float | int]:
+        # Persist only "current" values for delta comparisons.
         out: dict[str, float | int] = {}
-        for k, v in self.__dict__.items():
-            if v is None:
-                continue
-            out[k] = v
+        if self.usdt_toman is not None:
+            out["usdt_toman"] = self.usdt_toman
+        if self.eur_toman is not None:
+            out["eur_toman"] = self.eur_toman
+        if self.gbp_toman is not None:
+            out["gbp_toman"] = self.gbp_toman
+        if self.gold_ounce_usd is not None:
+            out["gold_ounce_usd"] = self.gold_ounce_usd
+        if self.gold_gram_18k_toman is not None:
+            out["gold_gram_18k_toman"] = self.gold_gram_18k_toman
+        if self.btc_usd is not None:
+            out["btc_usd"] = self.btc_usd
+        if self.eth_usd is not None:
+            out["eth_usd"] = self.eth_usd
         return out
 
 
@@ -144,6 +169,8 @@ def formatPriceLine(
     current: float | int | None,
     unit: str,
     previous: float | int | None,
+    low24: float | int | None = None,
+    high24: float | int | None = None,
 ) -> str:
     if current is None:
         return f"⚪ {label}: ناموجود"
@@ -155,15 +182,28 @@ def formatPriceLine(
         current_text = format_usd(float(current)).replace(" دلار", "")
         unit_label = "دلار"
 
+    extra_24h = ""
+    if low24 is not None and high24 is not None:
+        if unit == "toman":
+            low_text = format_toman(int(round(float(low24)))).replace(" تومان", "")
+            high_text = format_toman(int(round(float(high24)))).replace(" تومان", "")
+        else:
+            low_text = format_usd(float(low24)).replace(" دلار", "")
+            high_text = format_usd(float(high24)).replace(" دلار", "")
+        extra_24h = f"\n↳ کمینه/بیشینه ۲۴ساعت: {low_text} / {high_text} {unit_label}"
+
     if previous is None:
-        return f"⚪ {label}: {current_text} {unit_label}  داده قبلی موجود نیست➖"
+        return f"⚪ {label}: {current_text} {unit_label}  داده قبلی موجود نیست➖{extra_24h}"
 
     ch = calculateChange(float(current), float(previous))
     if ch.arrow == "➖":
-        return f"{ch.status_icon} {label}: {current_text} {unit_label}  {ch.diff_text}"
+        return f"{ch.status_icon} {label}: {current_text} {unit_label}  {ch.diff_text}{extra_24h}"
 
     diff_num = _fmt_number_for_diff(abs(float(current) - float(previous)), "usd" if unit == "usd" else "toman")
-    return f"{ch.status_icon} {label}: {current_text} {unit_label}  {diff_num}{ch.arrow} {to_persian_digits(ch.pct_text)}"
+    return (
+        f"{ch.status_icon} {label}: {current_text} {unit_label}  "
+        f"{diff_num}{ch.arrow} {to_persian_digits(ch.pct_text)}{extra_24h}"
+    )
 
 
 def formatTelegramMarketReport(
@@ -175,24 +215,80 @@ def formatTelegramMarketReport(
     lines: list[str] = [header, ""]
 
     # Order must match the spec.
-    lines.append(formatPriceLine("تتر", prices.usdt_toman, "toman", previous_prices.get("usdt_toman")))
-    lines.append(formatPriceLine("یورو", prices.eur_toman, "toman", previous_prices.get("eur_toman")))
-    lines.append(formatPriceLine("پوند", prices.gbp_toman, "toman", previous_prices.get("gbp_toman")))
+    lines.append(
+        formatPriceLine(
+            "تتر",
+            prices.usdt_toman,
+            "toman",
+            previous_prices.get("usdt_toman"),
+            prices.usdt_toman_low24,
+            prices.usdt_toman_high24,
+        )
+    )
+    lines.append(
+        formatPriceLine(
+            "یورو",
+            prices.eur_toman,
+            "toman",
+            previous_prices.get("eur_toman"),
+            prices.eur_toman_low24,
+            prices.eur_toman_high24,
+        )
+    )
+    lines.append(
+        formatPriceLine(
+            "پوند",
+            prices.gbp_toman,
+            "toman",
+            previous_prices.get("gbp_toman"),
+            prices.gbp_toman_low24,
+            prices.gbp_toman_high24,
+        )
+    )
     lines.append("")
 
-    lines.append(formatPriceLine("اونس طلا", prices.gold_ounce_usd, "usd", previous_prices.get("gold_ounce_usd")))
+    lines.append(
+        formatPriceLine(
+            "اونس طلا",
+            prices.gold_ounce_usd,
+            "usd",
+            previous_prices.get("gold_ounce_usd"),
+            prices.gold_ounce_usd_low24,
+            prices.gold_ounce_usd_high24,
+        )
+    )
     lines.append(
         formatPriceLine(
             "گرم طلای ۱۸ عیار",
             prices.gold_gram_18k_toman,
             "toman",
             previous_prices.get("gold_gram_18k_toman"),
+            prices.gold_gram_18k_toman_low24,
+            prices.gold_gram_18k_toman_high24,
         )
     )
     lines.append("")
 
-    lines.append(formatPriceLine("بیت‌کوین", prices.btc_usd, "usd", previous_prices.get("btc_usd")))
-    lines.append(formatPriceLine("اتریوم", prices.eth_usd, "usd", previous_prices.get("eth_usd")))
+    lines.append(
+        formatPriceLine(
+            "بیت‌کوین",
+            prices.btc_usd,
+            "usd",
+            previous_prices.get("btc_usd"),
+            prices.btc_usd_low24,
+            prices.btc_usd_high24,
+        )
+    )
+    lines.append(
+        formatPriceLine(
+            "اتریوم",
+            prices.eth_usd,
+            "usd",
+            previous_prices.get("eth_usd"),
+            prices.eth_usd_low24,
+            prices.eth_usd_high24,
+        )
+    )
     lines.append("")
     lines.append(f"⏱️ {format_jalali_datetime(timezone_name)}")
     return "\n".join(lines)
